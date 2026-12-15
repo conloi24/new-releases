@@ -35,7 +35,12 @@ MY_LIST = ROOT / "my_list.json"
 # ----------------------------------------------------------------------------
 LANGUAGE = "en"            # original language
 REGION = "US"
-TOP_N = 15                 # "Top picks" per section; everything else is collapsed
+# How many titles to list per month, ranked by TMDB popularity. Anything lower is
+# dropped, except a short "just missed the cut" list so a borderline title can
+# still be spotted. Raise the numbers if you feel real releases are being cut.
+SHOW_MOVIES = 25
+SHOW_TV = 15
+JUST_MISSED = 10
 MAX_PAGES = 25             # 20 results per page, so 500 per query
 
 # TMDB genre IDs to leave out. Documentary (99) and Animation (16) are kept.
@@ -52,7 +57,8 @@ NEW_WINDOW_DAYS = 365
 
 # Streaming services. They are found by NAME in TMDB's own provider list, so a
 # changed ID can't break them. An entry matches a provider whose name starts with
-# one of the words (or equals "max" exactly). Names containing "store" are skipped.
+# one of the words (or equals "max" exactly). Paid plans with ads are kept. Free
+# ad-supported tiers, Kids profiles, channel add-ons and storefronts are skipped.
 PROVIDER_MATCH = {
     "Netflix": ("netflix",),
     "Prime Video": ("amazon prime video",),
@@ -63,6 +69,8 @@ PROVIDER_MATCH = {
     "Peacock": ("peacock",),
     "Paramount+": ("paramount",),
 }
+SKIP_PROVIDER_WORDS = ("store", "free", "kids", "channel")
+
 # Used only if TMDB's provider list can't be fetched.
 FALLBACK_PROVIDER_IDS = [8, 9, 337, 15, 1899, 350, 386, 531]
 
@@ -232,7 +240,7 @@ def resolve_providers(kind):
         hits = []
         for p in listing:
             n = p["provider_name"].lower()
-            if "store" in n:
+            if any(w in n for w in SKIP_PROVIDER_WORDS):
                 continue
             if any(n == pat if pat == "max" else n.startswith(pat) for pat in pats):
                 hits.append(p)
@@ -376,19 +384,24 @@ def _row(item, kind, have):
                box, e(item["title"]), e(item["year"]), tags, _fmt_date(item["date"]), q, tmdb, undo))
 
 
+def ranked(items):
+    return sorted(items, key=lambda i: (-i["popularity"], i["title"].lower()))
+
+
 def _section(title, items, kind, have):
-    out = ['<section data-kind="%s"><h3>%s (%d)</h3>' % (kind, title, len(items))]
+    out = ['<section data-kind="%s"><h3>%s</h3>' % (kind, title)]
     if not items:
         out.append('<p class="empty">Nothing found.</p></section>')
         return "".join(out)
     out.append('<div class="bar"><button data-act="names">Copy names</button>'
                '<button data-act="ids">Copy IDs</button>'
                '<button data-act="added">Mark as added</button><span class="n"></span></div>')
-    items = sorted(items, key=lambda i: (-i["popularity"], i["title"].lower()))
-    top, rest = items[:TOP_N], items[TOP_N:]
+    items = ranked(items)
+    show = SHOW_MOVIES if kind == "movie" else SHOW_TV
+    top, rest = items[:show], items[show:show + JUST_MISSED]
     out.append("<ul>%s</ul>" % "".join(_row(i, kind, have) for i in top))
     if rest:
-        out.append('<details class="more"><summary>Everything else (%d)</summary><ul>%s</ul></details>'
+        out.append('<details class="more"><summary>Just missed the cut (%d)</summary><ul>%s</ul></details>'
                    % (len(rest), "".join(_row(i, kind, have) for i in rest)))
     out.append("</section>")
     return "".join(out)
@@ -403,8 +416,8 @@ def render():
         ym = f.stem
         label = "%s %s" % (calendar.month_name[int(ym[5:])], ym[:4])
         blocks.append(
-            '<details class="month"%s><summary>%s<span>%d movies &middot; %d shows</span></summary>%s%s</details>'
-            % (" open" if n == 0 else "", label, len(d["movies"]), len(d["tv"]),
+            '<details class="month"%s><summary>%s</summary>%s%s</details>'
+            % (" open" if n == 0 else "", label,
                _section("Movies", d["movies"], "movie", have_movies),
                _section("TV series", d["tv"], "tv", have_tv)))
     if not blocks:
@@ -413,7 +426,7 @@ def render():
             '<meta name="viewport" content="width=device-width,initial-scale=1">'
             '<title>New releases</title><style>%s</style></head><body><main>'
             '<h1>New releases</h1><p class="sub">English-language movies and new series, by release month. '
-            'Sorted by TMDB popularity; "Everything else" holds the rest.</p>'
+            'Each month lists the most popular titles first; a short "just missed the cut" list sits below.</p>'
             '<p class="opts"><label><input type="checkbox" id="hide"> Hide added and already-listed titles</label></p>'
             '%s</main><div id="toast"></div><script>%s</script></body></html>'
             % (CSS, "".join(blocks), JS))
@@ -445,10 +458,14 @@ def main():
         raise SystemExit("ERROR: %s" % e)
     if not movies and not tv:
         raise SystemExit("ERROR: nothing came back for %s - something is probably wrong." % ym)
+    print("\nFound %d movies and %d TV series before ranking." % (len(movies), len(tv)))
+    movies = ranked(movies)[:SHOW_MOVIES + JUST_MISSED]
+    tv = ranked(tv)[:SHOW_TV + JUST_MISSED]
     DATA_DIR.mkdir(exist_ok=True)
     (DATA_DIR / ("%s.json" % ym)).write_text(
         json.dumps({"month": ym, "movies": movies, "tv": tv}, indent=1), encoding="utf-8")
-    print("\nSaved %d movies and %d TV series for %s." % (len(movies), len(tv), ym))
+    print("Kept the top %d movies and %d TV series for %s (cutoff popularity: movies %.1f, TV %.1f)."
+          % (len(movies), len(tv), ym, movies[-1]["popularity"] if movies else 0, tv[-1]["popularity"] if tv else 0))
     render()
 
 
