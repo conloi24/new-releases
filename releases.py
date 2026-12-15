@@ -45,20 +45,35 @@ EXCLUDE_TV_GENRES = {10762, 10763, 10764, 10767}   # Kids, News, Reality, Talk
 # US theatrical release types: 2 = limited, 3 = wide
 THEATRICAL_TYPES = "2|3"
 
-# Streaming services (TMDB watch-provider IDs, US region)
-PROVIDERS = {
-    8: "Netflix", 9: "Prime Video", 337: "Disney+", 15: "Hulu",
-    1899: "Max", 350: "Apple TV+", 386: "Peacock", 531: "Paramount+",
+# A movie must be at most this many days older than the report month to count as
+# "new". This drops re-releases and anniversary screenings of old films, which
+# TMDB lists as US theatrical releases. Raise it if you want to catch more.
+NEW_WINDOW_DAYS = 365
+
+# Streaming services. They are found by NAME in TMDB's own provider list, so a
+# changed ID can't break them. An entry matches a provider whose name starts with
+# one of the words (or equals "max" exactly). Names containing "store" are skipped.
+PROVIDER_MATCH = {
+    "Netflix": ("netflix",),
+    "Prime Video": ("amazon prime video",),
+    "Disney+": ("disney plus", "disney+"),
+    "Hulu": ("hulu",),
+    "Max": ("hbo max", "max"),
+    "Apple TV+": ("apple tv",),
+    "Peacock": ("peacock",),
+    "Paramount+": ("paramount",),
 }
+# Used only if TMDB's provider list can't be fetched.
+FALLBACK_PROVIDER_IDS = [8, 9, 337, 15, 1899, 350, 386, 531]
 
 # TV networks and streamers (TMDB network IDs)
 NETWORKS = {
     6: "NBC", 2: "ABC", 16: "CBS", 19: "FOX", 71: "The CW",
-    49: "HBO", 3186: "Max", 67: "Showtime", 88: "FX", 174: "AMC",
+    49: "HBO", 3186: "HBO Max", 67: "Showtime", 88: "FX", 174: "AMC",
     318: "Starz", 80: "Adult Swim", 47: "Comedy Central", 68: "TBS",
     41: "TNT", 30: "USA Network", 1267: "Freeform", 2076: "Paramount Network",
     77: "Syfy", 213: "Netflix", 1024: "Prime Video", 453: "Hulu",
-    2739: "Disney+", 2552: "Apple TV+", 3353: "Peacock", 4330: "Paramount+",
+    2739: "Disney+", 2552: "Apple TV", 3353: "Peacock", 4330: "Paramount+",
 }
 
 # ----------------------------------------------------------------------------
@@ -129,14 +144,20 @@ def month_range(ym):
 # ----------------------------------------------------------------------------
 # Collecting
 # ----------------------------------------------------------------------------
-def _add(items, r, tag, kind, exclude):
+def _add(items, r, tag, kind, exclude, stats, earliest=None):
     if set(r.get("genre_ids") or []) & exclude:
+        stats["genre"] += 1
         return
     if not r.get("poster_path") or not (r.get("overview") or "").strip():
-        return  # empty placeholder entries
+        stats["empty"] += 1  # empty placeholder entries
+        return
     title = r.get("title") if kind == "movie" else r.get("name")
     date = r.get("release_date") if kind == "movie" else r.get("first_air_date")
     if not title or not date:
+        stats["empty"] += 1
+        return
+    if earliest and date < earliest:
+        stats["old"] += 1  # re-release of an older title
         return
     item = items.setdefault(r["id"], {
         "id": r["id"], "title": title, "date": date, "year": date[:4],
@@ -146,65 +167,99 @@ def _add(items, r, tag, kind, exclude):
         item["tags"].append(tag)
 
 
-def collect_movies(start, end):
-    items = {}
+def new_stats():
+    return {"genre": 0, "empty": 0, "old": 0}
+
+
+def report_stats(stats):
+    print("  skipped: %d older titles (re-releases), %d excluded genres, %d without poster/description"
+          % (stats["old"], stats["genre"], stats["empty"]))
+
+
+def collect_movies(start, end, providers):
+    items, stats = {}, new_stats()
+    earliest = (dt.date.fromisoformat(start) - dt.timedelta(days=NEW_WINDOW_DAYS)).isoformat()
     common = dict(language="en-US", with_original_language=LANGUAGE,
                   include_adult="false", sort_by="popularity.desc")
     print("Movies: US theatrical releases")
     for r in fetch_all("/discover/movie", region=REGION,
                        with_release_type=THEATRICAL_TYPES,
                        **{"release_date.gte": start, "release_date.lte": end}, **common):
-        _add(items, r, "Theatrical", "movie", EXCLUDE_MOVIE_GENRES)
-    print("  %d so far" % len(items))
+        _add(items, r, "Theatrical", "movie", EXCLUDE_MOVIE_GENRES, stats, earliest)
+    print("  %d kept so far" % len(items))
     print("Movies: on a major US streamer")
     for r in fetch_all("/discover/movie", watch_region=REGION,
-                       with_watch_providers="|".join(map(str, PROVIDERS)),
+                       with_watch_providers="|".join(map(str, providers)),
                        with_watch_monetization_types="flatrate",
                        **{"primary_release_date.gte": start, "primary_release_date.lte": end},
                        **common):
-        _add(items, r, "Streaming", "movie", EXCLUDE_MOVIE_GENRES)
-    print("  %d total" % len(items))
+        _add(items, r, "Streaming", "movie", EXCLUDE_MOVIE_GENRES, stats, earliest)
+    print("  %d kept in total" % len(items))
+    report_stats(stats)
     return list(items.values())
 
 
-def collect_tv(start, end):
-    items = {}
+def collect_tv(start, end, providers):
+    items, stats = {}, new_stats()
     common = dict(language="en-US", with_original_language=LANGUAGE,
                   sort_by="popularity.desc",
                   **{"first_air_date.gte": start, "first_air_date.lte": end})
     print("TV: US networks and streamers")
     for r in fetch_all("/discover/tv", with_networks="|".join(map(str, NETWORKS)), **common):
-        _add(items, r, None, "tv", EXCLUDE_TV_GENRES)
-    print("  %d so far" % len(items))
+        _add(items, r, None, "tv", EXCLUDE_TV_GENRES, stats)
+    print("  %d kept so far" % len(items))
     print("TV: on a major US streamer")
     for r in fetch_all("/discover/tv", watch_region=REGION,
-                       with_watch_providers="|".join(map(str, PROVIDERS)),
+                       with_watch_providers="|".join(map(str, providers)),
                        with_watch_monetization_types="flatrate", **common):
-        _add(items, r, None, "tv", EXCLUDE_TV_GENRES)
-    print("  %d total" % len(items))
+        _add(items, r, None, "tv", EXCLUDE_TV_GENRES, stats)
+    print("  %d kept in total" % len(items))
+    report_stats(stats)
     return list(items.values())
 
 
-def verify_ids():
-    """Print what each configured ID means so wrong IDs are easy to spot in the log."""
-    print("Streaming providers:")
+def resolve_providers(kind):
+    """Find streaming-provider IDs by name in TMDB's US list for 'movie' or 'tv'."""
     try:
-        known = {p["provider_id"]: p["provider_name"]
-                 for p in api("/watch/providers/movie", watch_region=REGION).get("results", [])}
+        listing = api("/watch/providers/%s" % kind, watch_region=REGION).get("results", [])
     except TMDBError:
-        known = {}
-    for pid, label in PROVIDERS.items():
-        actual = known.get(pid, "NOT FOUND")
-        flag = "" if actual != "NOT FOUND" else "   <-- check this ID"
-        print("  %-5s %-12s -> TMDB says: %s%s" % (pid, label, actual, flag))
-    print("TV networks:")
+        listing = []
+    if not listing:
+        print("  Could not fetch the provider list; using built-in IDs.")
+        return list(FALLBACK_PROVIDER_IDS)
+    ids, missing = [], []
+    for label, pats in PROVIDER_MATCH.items():
+        hits = []
+        for p in listing:
+            n = p["provider_name"].lower()
+            if "store" in n:
+                continue
+            if any(n == pat if pat == "max" else n.startswith(pat) for pat in pats):
+                hits.append(p)
+        if hits:
+            ids.extend(p["provider_id"] for p in hits)
+            print("  %-12s %s" % (label, ", ".join("%s=%s" % (p["provider_id"], p["provider_name"]) for p in hits)))
+        else:
+            missing.append(label)
+            print("  %-12s NOT FOUND" % label)
+    if missing:
+        print("  All provider names TMDB lists for the US (%s): %s"
+              % (kind, "; ".join(sorted(p["provider_name"] for p in listing))))
+    return sorted(set(ids))
+
+
+def verify_networks():
+    bad = []
     for nid, label in NETWORKS.items():
         try:
             actual = api("/network/%d" % nid).get("name", "?")
         except TMDBError:
             actual = "NOT FOUND"
-        flag = "" if actual.lower() == label.lower() else "   <-- differs from my label"
-        print("  %-5s %-18s -> TMDB says: %s%s" % (nid, label, actual, flag))
+        if actual.lower() != label.lower():
+            bad.append("  %s (%s): TMDB says %s" % (label, nid, actual))
+    print("TV networks: %d checked, %d differ%s" % (len(NETWORKS), len(bad), ":" if bad else ""))
+    for b in bad:
+        print(b)
 
 
 # ----------------------------------------------------------------------------
@@ -215,24 +270,76 @@ CSS = """
 @media(prefers-color-scheme:dark){:root{--bg:#161615;--fg:#ececea;--mut:#9a9a94;--line:#2c2c2a;--card:#1e1e1c;--acc:#e8826c}}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.45 system-ui,-apple-system,Segoe UI,sans-serif}
-main{max-width:760px;margin:0 auto;padding:20px 16px 60px}
+main{max-width:760px;margin:0 auto;padding:20px 16px 80px}
 h1{font-size:1.5rem;margin:.2em 0}
-.sub{color:var(--mut);font-size:.9rem;margin:0 0 20px}
+.sub{color:var(--mut);font-size:.9rem;margin:0 0 12px}
+.opts{font-size:.9rem;color:var(--mut);margin:0 0 8px}
 details.month{background:var(--card);border:1px solid var(--line);border-radius:12px;margin:14px 0;padding:0 16px}
 details.month>summary{font-size:1.15rem;font-weight:600;padding:14px 0;cursor:pointer}
 details.month>summary span{color:var(--mut);font-weight:400;font-size:.9rem;margin-left:8px}
 h3{font-size:.8rem;text-transform:uppercase;letter-spacing:.06em;color:var(--mut);margin:18px 0 6px}
+.bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:6px 0 4px;font-size:.85rem;color:var(--mut)}
+.bar button{font:inherit;color:var(--fg);background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:6px 10px;cursor:pointer}
+.bar button:active{background:var(--line)}
 ul{list-style:none;margin:0;padding:0}
-li{padding:9px 0;border-top:1px solid var(--line)}
+li{display:flex;gap:10px;padding:9px 0;border-top:1px solid var(--line)}
 li:first-child{border-top:0}
+li input,li .cb{flex:none;width:20px;height:20px;margin:2px 0 0}
+li .c{min-width:0}
 .t{font-weight:600}.y{color:var(--mut)}
 .meta{display:block;font-size:.85rem;color:var(--mut);margin-top:2px}
 .meta a{color:var(--acc);text-decoration:none;margin-right:10px}
 .tag{font-size:.72rem;border:1px solid var(--line);border-radius:99px;padding:1px 8px;margin-left:6px;color:var(--mut)}
-.have{color:#2e7d4f;border-color:#2e7d4f}
+.have .tag.l,.added .tag.l{color:#2e7d4f;border-color:#2e7d4f}
+li.added,li.have{opacity:.5}
+li.added .t{text-decoration:line-through}
+.hideadded li.added,.hideadded li.have{display:none}
 details.more{margin:6px 0 14px}
 details.more>summary{cursor:pointer;color:var(--acc);font-size:.9rem;padding:6px 0}
 .empty{color:var(--mut);font-size:.9rem}
+#toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:var(--fg);color:var(--bg);padding:9px 16px;border-radius:99px;font-size:.9rem;opacity:0;transition:opacity .2s;pointer-events:none}
+#toast.on{opacity:.95}
+"""
+
+JS = r"""
+(function(){
+  var K='newreleases.added.v1', added={};
+  try{added=JSON.parse(localStorage.getItem(K)||'{}')}catch(e){}
+  function save(){try{localStorage.setItem(K,JSON.stringify(added))}catch(e){}}
+  function key(li){return li.dataset.kind+':'+li.dataset.id}
+  function counts(){document.querySelectorAll('section[data-kind]').forEach(function(sec){
+    var n=sec.querySelectorAll('li input:checked').length, el=sec.querySelector('.n');
+    if(el)el.textContent=n?n+' selected':'';});}
+  function refresh(){
+    document.querySelectorAll('li[data-id]').forEach(function(li){
+      var a=!!added[key(li)], cb=li.querySelector('input'), u=li.querySelector('.undo'), t=li.querySelector('.tag.l');
+      li.classList.toggle('added',a);
+      if(cb){cb.disabled=a; if(a)cb.checked=false;}
+      if(u)u.hidden=!a;
+      if(t&&!li.classList.contains('have'))t.hidden=!a;
+    });counts();}
+  var toastEl=document.getElementById('toast'),tt;
+  function toast(m){toastEl.textContent=m;toastEl.classList.add('on');clearTimeout(tt);tt=setTimeout(function(){toastEl.classList.remove('on')},1800);}
+  function copy(text,msg){
+    function fallback(){var x=document.createElement('textarea');x.value=text;document.body.appendChild(x);x.select();
+      try{document.execCommand('copy');toast(msg)}catch(e){toast('Copy failed')}document.body.removeChild(x);}
+    if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(text).then(function(){toast(msg)},fallback);}
+    else fallback();}
+  document.addEventListener('change',function(e){if(e.target.matches('li input'))counts();
+    if(e.target.id==='hide')document.body.classList.toggle('hideadded',e.target.checked);});
+  document.addEventListener('click',function(e){
+    var u=e.target.closest('.undo');
+    if(u){e.preventDefault();delete added[key(u.closest('li'))];save();refresh();return;}
+    var b=e.target.closest('button[data-act]'); if(!b)return;
+    var sec=b.closest('section'), picks=[].slice.call(sec.querySelectorAll('li input:checked')).map(function(c){return c.closest('li')});
+    if(!picks.length){toast('Nothing selected');return;}
+    var act=b.dataset.act;
+    if(act==='names')copy(picks.map(function(li){return li.dataset.title}).join('\n'),'Copied '+picks.length+' name'+(picks.length>1?'s':''));
+    else if(act==='ids')copy(picks.map(function(li){return li.dataset.id}).join('\n'),'Copied '+picks.length+' ID'+(picks.length>1?'s':''));
+    else if(act==='added'){picks.forEach(function(li){added[key(li)]=1});save();refresh();toast('Marked '+picks.length+' as added');}
+  });
+  refresh();
+})();
 """
 
 
@@ -257,26 +364,33 @@ def _row(item, kind, have):
     word = "movie" if kind == "movie" else "TV series"
     q = urllib.parse.quote_plus("%s %s %s" % (item["title"], item["year"], word))
     tmdb = "https://www.themoviedb.org/%s/%d" % ("movie" if kind == "movie" else "tv", item["id"])
+    on_list = item["id"] in have
     tags = "".join('<span class="tag">%s</span>' % e(t) for t in item["tags"])
-    if item["id"] in have:
-        tags += '<span class="tag have">on your list</span>'
-    return ('<li><span class="t">%s</span> <span class="y">(%s)</span>%s'
-            '<span class="meta">%s &middot; <a href="https://www.google.com/search?q=%s">Search</a>'
-            '<a href="%s">TMDB</a></span></li>'
-            % (e(item["title"]), e(item["year"]), tags, _fmt_date(item["date"]), q, tmdb))
+    tags += '<span class="tag l"%s>%s</span>' % ("" if on_list else " hidden", "on your list" if on_list else "added")
+    box = '<span class="cb"></span>' if on_list else '<input type="checkbox" aria-label="select">'
+    undo = "" if on_list else '<a href="#" class="undo" hidden>undo</a>'
+    return ('<li data-kind="%s" data-id="%d" data-title="%s"%s>%s<div class="c"><span class="t">%s</span> '
+            '<span class="y">(%s)</span>%s<span class="meta">%s &middot; <a href="https://www.google.com/search?q=%s">Search</a>'
+            '<a href="%s">TMDB</a>%s</span></div></li>'
+            % (kind, item["id"], e(item["title"], quote=True), ' class="have"' if on_list else "",
+               box, e(item["title"]), e(item["year"]), tags, _fmt_date(item["date"]), q, tmdb, undo))
 
 
 def _section(title, items, kind, have):
-    out = ["<h3>%s (%d)</h3>" % (title, len(items))]
+    out = ['<section data-kind="%s"><h3>%s (%d)</h3>' % (kind, title, len(items))]
     if not items:
-        out.append('<p class="empty">Nothing found.</p>')
+        out.append('<p class="empty">Nothing found.</p></section>')
         return "".join(out)
+    out.append('<div class="bar"><button data-act="names">Copy names</button>'
+               '<button data-act="ids">Copy IDs</button>'
+               '<button data-act="added">Mark as added</button><span class="n"></span></div>')
     items = sorted(items, key=lambda i: (-i["popularity"], i["title"].lower()))
     top, rest = items[:TOP_N], items[TOP_N:]
     out.append("<ul>%s</ul>" % "".join(_row(i, kind, have) for i in top))
     if rest:
         out.append('<details class="more"><summary>Everything else (%d)</summary><ul>%s</ul></details>'
                    % (len(rest), "".join(_row(i, kind, have) for i in rest)))
+    out.append("</section>")
     return "".join(out)
 
 
@@ -299,8 +413,10 @@ def render():
             '<meta name="viewport" content="width=device-width,initial-scale=1">'
             '<title>New releases</title><style>%s</style></head><body><main>'
             '<h1>New releases</h1><p class="sub">English-language movies and new series, by release month. '
-            'Sorted by TMDB popularity; "Everything else" holds the rest.</p>%s</main></body></html>'
-            % (CSS, "".join(blocks)))
+            'Sorted by TMDB popularity; "Everything else" holds the rest.</p>'
+            '<p class="opts"><label><input type="checkbox" id="hide"> Hide added and already-listed titles</label></p>'
+            '%s</main><div id="toast"></div><script>%s</script></body></html>'
+            % (CSS, "".join(blocks), JS))
     DOCS_DIR.mkdir(exist_ok=True)
     (DOCS_DIR / "index.html").write_text(page, encoding="utf-8")
     print("Page rebuilt from %d month(s)." % len(months))
@@ -317,10 +433,14 @@ def main():
     start, end = month_range(ym)
     print("Report month: %s (%s to %s)\n" % (ym, start, end))
     try:
-        verify_ids()
+        print("Streaming providers (movies):")
+        movie_providers = resolve_providers("movie")
+        print("Streaming providers (TV):")
+        tv_providers = resolve_providers("tv")
+        verify_networks()
         print()
-        movies = collect_movies(start, end)
-        tv = collect_tv(start, end)
+        movies = collect_movies(start, end, movie_providers)
+        tv = collect_tv(start, end, tv_providers)
     except TMDBError as e:
         raise SystemExit("ERROR: %s" % e)
     if not movies and not tv:
