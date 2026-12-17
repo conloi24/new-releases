@@ -2,15 +2,26 @@ name: Monthly releases
 
 on:
   schedule:
-    - cron: "0 14 1 * *"   # 1st of every month, 14:00 UTC (8am Central)
+    - cron: "0 14 1 * *"   # 1st of every month, 14:00 UTC (8am Central): last month's report
+    - cron: "0 14 5 1 *"   # Jan 5th: year-end sleeper report (starts with 2027, so first runs Jan 2028)
   workflow_dispatch:
     inputs:
       month:
-        description: "Month to report on, like 2026-11 (leave blank for last month)"
+        description: "Monthly report: month like 2026-11 (blank = last month)"
         required: false
+      year:
+        description: "Year-end report instead: year like 2027 (leave the month blank)"
+        required: false
+  push:
+    paths:
+      - my_list.json        # the Excel button updates this; the page is rebuilt right away
 
 permissions:
   contents: write
+
+concurrency:
+  group: releases
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -22,11 +33,27 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Build report
+      - name: Rebuild page (your list changed)
+        if: github.event_name == 'push'
+        run: python releases.py --render-only
+
+      - name: Monthly report
+        if: >-
+          (github.event_name == 'schedule' && github.event.schedule == '0 14 1 * *') ||
+          (github.event_name == 'workflow_dispatch' && github.event.inputs.year == '')
         env:
           TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
           REPORT_MONTH: ${{ github.event.inputs.month }}
         run: python releases.py
+
+      - name: Year-end report
+        if: >-
+          (github.event_name == 'schedule' && github.event.schedule == '0 14 5 1 *') ||
+          (github.event_name == 'workflow_dispatch' && github.event.inputs.year != '')
+        env:
+          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+          REPORT_YEAR: ${{ github.event.inputs.year }}
+        run: python releases.py --year
 
       - name: Save results
         run: |
