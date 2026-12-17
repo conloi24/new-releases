@@ -11,6 +11,8 @@ Usage:
     python releases.py                  # report on the previous month
     REPORT_MONTH=2026-11 python releases.py
     python releases.py --render-only    # rebuild the page from saved data
+    python releases.py --year           # year-end "sleeper hits" report (last year)
+    REPORT_YEAR=2027 python releases.py --year
 """
 import calendar
 import datetime as dt
@@ -55,6 +57,25 @@ THEATRICAL_TYPES = "2|3"
 # TMDB lists as US theatrical releases. Raise it if you want to catch more.
 NEW_WINDOW_DAYS = 365
 
+# Holiday-themed titles are skipped when their release date falls in these months.
+# A title is skipped if its name or description contains any of the words.
+HOLIDAY_MONTHS = {10, 11, 12}
+HOLIDAY_WORDS = ("christmas", "xmas", "hanukkah", "chanukah", "kwanzaa", "thanksgiving",
+                 "santa claus", "holiday season", "the holidays", "festive")
+
+# TMDB's "Family" genre only adds a small tag. It never blocks anything.
+FAMILY_GENRE = 10751
+
+# Year-end "sleeper hits": titles that were NOT on a monthly top list but are now
+# popular and well rated. The first report is for SLEEPER_FIRST_YEAR and covers only
+# that year; later reports cover the previous October-December plus the whole year.
+SLEEPER_FIRST_YEAR = 2027
+SLEEPER_MIN_VOTES_MOVIE = 300
+SLEEPER_MIN_VOTES_TV = 150
+SLEEPER_MIN_RATING = 6.5
+SLEEPER_SHOW_MOVIES = 15
+SLEEPER_SHOW_TV = 10
+
 # Streaming services. They are found by NAME in TMDB's own provider list, so a
 # changed ID can't break them. An entry matches a provider whose name starts with
 # one of the words (or equals "max" exactly). Paid plans with ads are kept. Free
@@ -86,6 +107,7 @@ NETWORKS = {
 
 # ----------------------------------------------------------------------------
 KEY = os.environ.get("TMDB_API_KEY", "").strip()
+HOLIDAY_RE = re.compile("|".join(re.escape(w) for w in HOLIDAY_WORDS), re.I)
 
 
 class TMDBError(Exception):
@@ -152,7 +174,8 @@ def month_range(ym):
 # ----------------------------------------------------------------------------
 # Collecting
 # ----------------------------------------------------------------------------
-def _add(items, r, tag, kind, exclude, stats, earliest=None):
+def _add(items, r, tag, kind, exclude, stats, earliest=None,
+         min_votes=0, min_rating=0.0, rich=False):
     if set(r.get("genre_ids") or []) & exclude:
         stats["genre"] += 1
         return
@@ -161,27 +184,43 @@ def _add(items, r, tag, kind, exclude, stats, earliest=None):
         return
     title = r.get("title") if kind == "movie" else r.get("name")
     date = r.get("release_date") if kind == "movie" else r.get("first_air_date")
-    if not title or not date:
+    if not title or not date or len(date) < 10:
         stats["empty"] += 1
         return
     if earliest and date < earliest:
         stats["old"] += 1  # re-release of an older title
         return
+    if int(date[5:7]) in HOLIDAY_MONTHS and HOLIDAY_RE.search("%s %s" % (title, r.get("overview") or "")):
+        stats["holiday"].add(title)  # holiday-themed
+        return
+    if (r.get("vote_count") or 0) < min_votes or (r.get("vote_average") or 0) < min_rating:
+        stats["quality"] += 1
+        return
     item = items.setdefault(r["id"], {
         "id": r["id"], "title": title, "date": date, "year": date[:4],
         "popularity": round(r.get("popularity") or 0, 1), "tags": [],
     })
-    if tag and tag not in item["tags"]:
-        item["tags"].append(tag)
+    if rich:
+        item["rating"] = round(r.get("vote_average") or 0, 1)
+        item["votes"] = r.get("vote_count") or 0
+    for t in (tag, "Family" if FAMILY_GENRE in (r.get("genre_ids") or []) else None):
+        if t and t not in item["tags"]:
+            item["tags"].append(t)
 
 
 def new_stats():
-    return {"genre": 0, "empty": 0, "old": 0}
+    return {"genre": 0, "empty": 0, "old": 0, "quality": 0, "holiday": set()}
 
 
 def report_stats(stats):
     print("  skipped: %d older titles (re-releases), %d excluded genres, %d without poster/description"
           % (stats["old"], stats["genre"], stats["empty"]))
+    if stats["quality"]:
+        print("  skipped: %d below the vote/rating minimum" % stats["quality"])
+    if stats["holiday"]:
+        names = sorted(stats["holiday"])
+        print("  skipped %d holiday-themed: %s%s"
+              % (len(names), "; ".join(names[:40]), " ..." if len(names) > 40 else ""))
 
 
 def collect_movies(start, end, providers):
@@ -224,6 +263,87 @@ def collect_tv(start, end, providers):
     print("  %d kept in total" % len(items))
     report_stats(stats)
     return list(items.values())
+
+
+def year_window(year):
+    start = "%d-01-01" % year if year == SLEEPER_FIRST_YEAR else "%d-10-01" % (year - 1)
+    return start, "%d-12-31" % year
+
+
+def shown_ids(start, end):
+    """IDs that were on a monthly top list (not 'just missed') inside the window."""
+    seen = {"movie": set(), "tv": set()}
+    for f in DATA_DIR.glob("????-??.json"):
+        if not (start[:7] <= f.stem <= end[:7]):
+            continue
+        d = json.loads(f.read_text())
+        for kind, key, n in (("movie", "movies", SHOW_MOVIES), ("tv", "tv", SHOW_TV)):
+            seen[kind].update(i["id"] for i in ranked(d.get(key, []))[:n])
+    return seen
+
+
+def collect_sleepers(start, end, movie_providers, tv_providers, seen):
+    earliest = (dt.date.fromisoformat(start) - dt.timedelta(days=NEW_WINDOW_DAYS)).isoformat()
+    movies, tv = {}, {}
+    ms, ts = new_stats(), new_stats()
+    mq = dict(language="en-US", with_original_language=LANGUAGE, include_adult="false",
+              sort_by="popularity.desc", **{"vote_count.gte": SLEEPER_MIN_VOTES_MOVIE,
+                                           "vote_average.gte": SLEEPER_MIN_RATING})
+    tq = dict(language="en-US", with_original_language=LANGUAGE, sort_by="popularity.desc",
+              **{"vote_count.gte": SLEEPER_MIN_VOTES_TV, "vote_average.gte": SLEEPER_MIN_RATING,
+                 "first_air_date.gte": start, "first_air_date.lte": end})
+    mk = dict(earliest=earliest, min_votes=SLEEPER_MIN_VOTES_MOVIE, min_rating=SLEEPER_MIN_RATING, rich=True)
+    tk = dict(min_votes=SLEEPER_MIN_VOTES_TV, min_rating=SLEEPER_MIN_RATING, rich=True)
+    print("Movies: US theatrical")
+    for r in fetch_all("/discover/movie", region=REGION, with_release_type=THEATRICAL_TYPES,
+                       **{"release_date.gte": start, "release_date.lte": end}, **mq):
+        _add(movies, r, "Theatrical", "movie", EXCLUDE_MOVIE_GENRES, ms, **mk)
+    print("Movies: on a major US streamer")
+    for r in fetch_all("/discover/movie", watch_region=REGION,
+                       with_watch_providers="|".join(map(str, movie_providers)),
+                       with_watch_monetization_types="flatrate",
+                       **{"primary_release_date.gte": start, "primary_release_date.lte": end}, **mq):
+        _add(movies, r, "Streaming", "movie", EXCLUDE_MOVIE_GENRES, ms, **mk)
+    print("TV: networks and streamers")
+    for r in fetch_all("/discover/tv", with_networks="|".join(map(str, NETWORKS)), **tq):
+        _add(tv, r, None, "tv", EXCLUDE_TV_GENRES, ts, **tk)
+    for r in fetch_all("/discover/tv", watch_region=REGION,
+                       with_watch_providers="|".join(map(str, tv_providers)),
+                       with_watch_monetization_types="flatrate", **tq):
+        _add(tv, r, None, "tv", EXCLUDE_TV_GENRES, ts, **tk)
+    found = (len(movies), len(tv))
+    movies = [i for i in movies.values() if i["id"] not in seen["movie"]]
+    tv = [i for i in tv.values() if i["id"] not in seen["tv"]]
+    print("  %d movies and %d series passed the vote/rating bar; %d and %d were not on a monthly top list"
+          % (found[0], found[1], len(movies), len(tv)))
+    report_stats(ms)
+    return ranked(movies)[:SLEEPER_SHOW_MOVIES], ranked(tv)[:SLEEPER_SHOW_TV]
+
+
+def main_year():
+    if not KEY:
+        raise SystemExit("TMDB_API_KEY is not set.")
+    env = os.environ.get("REPORT_YEAR", "").strip()
+    year = int(env) if env else dt.datetime.now(dt.timezone.utc).year - 1
+    if year < SLEEPER_FIRST_YEAR:
+        print("No year-end report for %d (they start with %d)." % (year, SLEEPER_FIRST_YEAR))
+        return
+    start, end = year_window(year)
+    print("Year-end report for %d (releases %s to %s)\n" % (year, start, end))
+    try:
+        print("Streaming providers (movies):")
+        movie_providers = resolve_providers("movie")
+        print("Streaming providers (TV):")
+        tv_providers = resolve_providers("tv")
+        movies, tv = collect_sleepers(start, end, movie_providers, tv_providers, shown_ids(start, end))
+    except TMDBError as e:
+        raise SystemExit("ERROR: %s" % e)
+    DATA_DIR.mkdir(exist_ok=True)
+    (DATA_DIR / ("year-%d.json" % year)).write_text(
+        json.dumps({"year": year, "start": start, "end": end, "movies": movies, "tv": tv}, indent=1),
+        encoding="utf-8")
+    print("\nSaved %d movies and %d TV series for the %d year-end report." % (len(movies), len(tv), year))
+    render()
 
 
 def resolve_providers(kind):
@@ -377,18 +497,21 @@ def _row(item, kind, have):
     tags += '<span class="tag l"%s>%s</span>' % ("" if on_list else " hidden", "on your list" if on_list else "added")
     box = '<span class="cb"></span>' if on_list else '<input type="checkbox" aria-label="select">'
     undo = "" if on_list else '<a href="#" class="undo" hidden>undo</a>'
+    when = _fmt_date(item["date"])
+    if item.get("rating"):
+        when += " &middot; &#9733; %.1f (%s votes)" % (item["rating"], format(item.get("votes", 0), ","))
     return ('<li data-kind="%s" data-id="%d" data-title="%s"%s>%s<div class="c"><span class="t">%s</span> '
             '<span class="y">(%s)</span>%s<span class="meta">%s &middot; <a href="https://www.google.com/search?q=%s">Search</a>'
             '<a href="%s">TMDB</a>%s</span></div></li>'
             % (kind, item["id"], e(item["title"], quote=True), ' class="have"' if on_list else "",
-               box, e(item["title"]), e(item["year"]), tags, _fmt_date(item["date"]), q, tmdb, undo))
+               box, e(item["title"]), e(item["year"]), tags, when, q, tmdb, undo))
 
 
 def ranked(items):
     return sorted(items, key=lambda i: (-i["popularity"], i["title"].lower()))
 
 
-def _section(title, items, kind, have):
+def _section(title, items, kind, have, show=None, missed=None):
     out = ['<section data-kind="%s"><h3>%s</h3>' % (kind, title)]
     if not items:
         out.append('<p class="empty">Nothing found.</p></section>')
@@ -397,8 +520,11 @@ def _section(title, items, kind, have):
                '<button data-act="ids">Copy IDs</button>'
                '<button data-act="added">Mark as added</button><span class="n"></span></div>')
     items = ranked(items)
-    show = SHOW_MOVIES if kind == "movie" else SHOW_TV
-    top, rest = items[:show], items[show:show + JUST_MISSED]
+    if show is None:
+        show = SHOW_MOVIES if kind == "movie" else SHOW_TV
+    if missed is None:
+        missed = JUST_MISSED
+    top, rest = items[:show], items[show:show + missed]
     out.append("<ul>%s</ul>" % "".join(_row(i, kind, have) for i in top))
     if rest:
         out.append('<details class="more"><summary>Just missed the cut (%d)</summary><ul>%s</ul></details>'
@@ -411,6 +537,14 @@ def render():
     have_movies, have_tv = load_my_list()
     months = sorted(DATA_DIR.glob("????-??.json"), reverse=True)
     blocks = []
+    for f in sorted(DATA_DIR.glob("year-????.json"), reverse=True):
+        d = json.loads(f.read_text())
+        blocks.append(
+            '<details class="month"><summary>%s year-end sleepers</summary>'
+            '<p class="empty">Released %s to %s. Not on a monthly top list, but now popular and well rated.</p>%s%s</details>'
+            % (d["year"], d["start"], d["end"],
+               _section("Movies", d["movies"], "movie", have_movies, show=len(d["movies"]), missed=0),
+               _section("TV series", d["tv"], "tv", have_tv, show=len(d["tv"]), missed=0)))
     for n, f in enumerate(months):
         d = json.loads(f.read_text())
         ym = f.stem
@@ -439,6 +573,9 @@ def render():
 def main():
     if "--render-only" in sys.argv:
         render()
+        return
+    if "--year" in sys.argv:
+        main_year()
         return
     if not KEY:
         raise SystemExit("TMDB_API_KEY is not set.")
